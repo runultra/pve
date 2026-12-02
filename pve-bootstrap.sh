@@ -82,7 +82,7 @@
 set -Eeuo pipefail
 trap 'printf "\n[xx] unexpected failure at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
-VERSION="1.9.0"
+VERSION="1.9.1"
 TS="$(date +%Y%m%d-%H%M%S)"
 BACKUP_DIR="/root/pve-bootstrap-backup/${TS}"
 IFACES="/etc/network/interfaces"
@@ -264,21 +264,42 @@ colordiff() { # colorize unified diff on stdin
 # drop keystrokes typed ahead (e.g. while a check was running) so they can't
 # leak into the next answer
 flush_tty() { local _junk; while read -r -s -t 0.05 -n 256 _junk </dev/tty 2>/dev/null; do :; done; return 0; }
-ask() { # ask "Prompt" "default" -> echoes answer
-  local prompt="$1" def="${2-}" ans
-  if (( ASSUME_YES )); then printf '%s\n' "$def"; return; fi
-  flush_tty
-  read -r -p "  ${C_B}${S_Q}${C_0} ${prompt} ${C_D}[${def}]${C_0} " ans </dev/tty || true
-  printf '%s\n' "${ans:-$def}"
+ask() { # ask "Prompt" "default" ["what's expected" validator [args...]] -> echoes answer
+  # With a validator, a bad answer is rejected and the question asked again
+  # (interactive), or the run stops before changing anything (-y / defaults).
+  local prompt="$1" def="${2-}" hint="${3-}" ans
+  local -a check=("${@:4}")
+  if (( ASSUME_YES )); then
+    if (( ${#check[@]} )) && ! "${check[@]}" "$def"; then
+      die "No valid default for: ${prompt} (got '${def}'; expected ${hint}). Pass it as an env var."
+    fi
+    printf '%s\n' "$def"; return
+  fi
+  while :; do
+    flush_tty
+    read -r -p "  ${C_B}${S_Q}${C_0} ${prompt} ${C_D}[${def}]${C_0} " ans </dev/tty || true
+    ans="${ans:-$def}"
+    ans="${ans#"${ans%%[![:space:]]*}"}"; ans="${ans%"${ans##*[![:space:]]}"}"   # trim
+    if (( ${#check[@]} == 0 )) || "${check[@]}" "$ans"; then
+      printf '%s\n' "$ans"; return
+    fi
+    printf '  %s%s%s %s\n' "$C_R" "$S_ERR" "$C_0" "'${ans}' isn't valid: expected ${hint}. Try again." >/dev/tty
+  done
 }
-confirm() { # confirm "Prompt" y|n
+confirm() { # confirm "Prompt" y|n ; anything but y/yes/n/no/Enter is asked again
   local prompt="$1" def="${2:-n}" ans hint
   [[ $def == y ]] && hint="Y/n" || hint="y/N"
   if (( ASSUME_YES )); then [[ $def == y ]]; return; fi
-  flush_tty
-  read -r -p "  ${C_B}${S_Q}${C_0} ${prompt} ${C_D}(${hint})${C_0} " ans </dev/tty || true
-  ans="${ans:-$def}"
-  [[ ${ans,,} == y || ${ans,,} == yes ]]
+  while :; do
+    flush_tty
+    read -r -p "  ${C_B}${S_Q}${C_0} ${prompt} ${C_D}(${hint})${C_0} " ans </dev/tty || true
+    ans="${ans:-$def}"; ans="${ans,,}"; ans="${ans//[[:space:]]/}"
+    case "$ans" in
+      y|yes) return 0 ;;
+      n|no)  return 1 ;;
+    esac
+    printf '  %s%s%s %s\n' "$C_R" "$S_ERR" "$C_0" "Please answer y or n." >/dev/tty
+  done
 }
 
 backup() { # backup <file> : copy into BACKUP_DIR preserving path
@@ -288,8 +309,36 @@ backup() { # backup <file> : copy into BACKUP_DIR preserving path
   cp -a "$f" "${BACKUP_DIR}${f}"
 }
 
-valid_cidr() { [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]]; }
-valid_ip()   { [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; }
+valid_ip() {
+  [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  local o; for o in "${BASH_REMATCH[@]:1}"; do (( 10#$o <= 255 )) || return 1; done
+}
+valid_cidr() { [[ $1 =~ ^([^/]+)/([0-9]|[12][0-9]|3[0-2])$ ]] && valid_ip "${BASH_REMATCH[1]}"; }
+
+# validators for ask(): each takes the answer as its last argument
+v_ip()          { valid_ip "$1"; }
+v_ip_or_blank() { [[ -z $1 ]] || valid_ip "$1"; }
+v_cidr()        { valid_cidr "$1"; }
+v_nonblank()    { [[ -n ${1//[[:space:]]/} ]]; }
+v_abspath()     { [[ $1 == /* && $1 != *[[:space:]]* ]]; }
+v_choice()      { local a="${!#}" c; for c in "${@:1:$#-1}"; do [[ $a == "$c" ]] && return 0; done; return 1; }
+v_int()         { local a="$3"; [[ $a =~ ^[0-9]+$ ]] && (( 10#$a >= $1 && 10#$a <= $2 )); }
+v_clname()      { [[ $1 =~ ^[A-Za-z0-9-]{1,15}$ ]]; }
+v_fqdn_or_blank() { [[ -z $1 || $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; }
+v_vip_range_or_blank() { [[ -z $1 ]] || valid_vip_range "$1"; }
+v_link()        { valid_ip "$1" && { (( DRY_RUN )) || local_has_ip "$1"; }; }   # must be on this node
+v_link_or_blank() { [[ -z $1 ]] || v_link "$1"; }
+v_nics() { # 1-2 physical NICs, none of them a vmbr0 port
+  local -a w; read -r -a w <<<"$1"
+  (( ${#w[@]} >= 1 && ${#w[@]} <= 2 )) || return 1
+  local n; for n in "${w[@]}"; do
+    in_list "$n" "${NICS[@]}" || return 1
+    in_list "$n" "${MGMT_NICS[@]}" && return 1
+  done
+  [[ ${w[0]} != "${w[1]:-}" ]]
+}
+v_storage_id() { [[ $1 =~ ^[A-Za-z][A-Za-z0-9._-]*$ ]]; }
+v_mignet() { case "$1" in skip|keep) return 0 ;; vmbr*) [[ -n "$(iface_subnet "$1")" ]] ;; *) valid_cidr "$1" ;; esac; }
 
 # -----------------------------------------------------------------------------
 # preflight
@@ -886,8 +935,8 @@ vast_cluster_conf_setup() {
     return 0
   fi
   local pool range
-  pool="${VAST_POOL_FQDN:-$(ask "VAST VIP pool FQDN (for multipath; VAST DNS delegated)" "")}"
-  range="${VAST_VIP_RANGE:-$(ask "VIP pool range for multipath (first-last, e.g. 172.200.201.145-172.200.201.150)" "")}"
+  pool="${VAST_POOL_FQDN:-$(ask "VAST VIP pool FQDN (for multipath; VAST DNS delegated)" "" "a hostname, or blank" v_fqdn_or_blank)}"
+  range="${VAST_VIP_RANGE:-$(ask "VIP pool range for multipath (first-last, e.g. 172.200.201.145-172.200.201.150)" "" "first-last IPs in one /24, or blank" v_vip_range_or_blank)}"
   if [[ -z $pool || -z $range ]]; then
     warn "No pool/range given: vastnfs is installed but storages stay on the stock-style options."
     warn "Set them later in ${VAST_CLUSTER_CONF} (POOL_FQDN=, VIP_RANGE=) and run: vastnfs-pve.sh sync --remount"
@@ -1380,8 +1429,8 @@ setup_network() {
 
   NEW_VMBR0_ADDR="" NEW_VMBR0_GW=""
   local a0 g0
-  a0="${VMBR0_ADDR:-$(ask "vmbr0 address/CIDR" "$cur0")}"
-  g0="${VMBR0_GW:-$(ask "vmbr0 gateway" "${curgw}")}"
+  a0="${VMBR0_ADDR:-$(ask "vmbr0 address/CIDR" "$cur0" "an address/prefix like 10.143.12.161/16" v_cidr)}"
+  g0="${VMBR0_GW:-$(ask "vmbr0 gateway" "${curgw}" "an IPv4 address, or blank" v_ip_or_blank)}"
   valid_cidr "$a0" || die "Bad vmbr0 address: $a0"
   [[ -z $g0 ]] || valid_ip "$g0" || die "Bad vmbr0 gateway: $g0"
   [[ $a0 != "$cur0" ]] && NEW_VMBR0_ADDR="$a0"
@@ -1404,7 +1453,7 @@ setup_network() {
     [[ -n $existing ]] && info "vmbr1 currently on: ${existing}"
     info "Suggested vmbr1 NICs: ${def}"
   fi
-  HS_NICS="$(ask "NICs for vmbr1 (space separated, 1 or 2)" "$def")"
+  HS_NICS="$(ask "NICs for vmbr1 (space separated, 1 or 2)" "$def" "1 or 2 NIC names from the table, not a vmbr0 port" v_nics)"
   local -a hs; read -r -a hs <<<"$HS_NICS"
   (( ${#hs[@]} >= 1 )) || die "Need at least one NIC for vmbr1."
   local n
@@ -1422,7 +1471,7 @@ setup_network() {
   rec="$(recommend_bond_mode "${hs[@]}")"; rec_mode="${rec%%|*}"; rec_why="${rec#*|}"
   info "Bond recommendation: ${C_BOLD}${rec_mode}${C_0} (${rec_why})"
   [[ $HS_MODE == auto ]] && HS_MODE="$rec_mode"
-  HS_MODE="$(ask "vmbr1 mode (active-backup | 802.3ad needs LACP/MLAG | split needs vastnfs + 2 NICs)" "$HS_MODE")"
+  HS_MODE="$(ask "vmbr1 mode (active-backup | 802.3ad needs LACP/MLAG | split needs vastnfs + 2 NICs)" "$HS_MODE" "active-backup, 802.3ad or split" v_choice active-backup 802.3ad split)"
   case "$HS_MODE" in
     active-backup|802.3ad) ;;
     split)
@@ -1442,7 +1491,7 @@ setup_network() {
     warn "Cluster peer runs its high-speed net at MTU ${PEER_HS_MTU}; defaulting to that."
     HS_MTU="$PEER_HS_MTU"
   fi
-  HS_MTU="$(ask "MTU for vmbr1 path" "$HS_MTU")"
+  HS_MTU="$(ask "MTU for vmbr1 path" "$HS_MTU" "a number from 1280 to 9216" v_int 1280 9216)"
   [[ $HS_MTU =~ ^[0-9]+$ ]] && (( HS_MTU >= 1280 && HS_MTU <= 9216 )) || die "Bad MTU: $HS_MTU"
   for n in "${hs[@]}"; do
     # switch MFS counts the L2 header (+14, +4 with a VLAN tag); 1522 is the classic non-jumbo value
@@ -1468,11 +1517,11 @@ setup_network() {
     def1="${PEER_HS_NET3}.${octet}/${PEER_HS_CIDR}"
     info "Using the cluster's high-speed subnet for vmbr1 (from ${CL_PEER_NODE})"
   fi
-  VMBR1_ADDR="${VMBR1_ADDR:-$(ask "vmbr1 address/CIDR" "${cur1:-$def1}")}"
+  VMBR1_ADDR="${VMBR1_ADDR:-$(ask "vmbr1 address/CIDR" "${cur1:-$def1}" "an address/prefix like 172.200.12.161/16" v_cidr)}"
   valid_cidr "$VMBR1_ADDR" || die "Bad vmbr1 address: $VMBR1_ADDR"
   if [[ $HS_MODE == split ]]; then
     local cur2; cur2="$(ip -4 -o addr show dev "${hs[1]}" 2>/dev/null | awk '{print $4}' | head -1 || true)"
-    HS_NIC2_ADDR="${HS_NIC2_ADDR:-$(ask "${hs[1]} address/CIDR (2nd storage IP, same subnet as vmbr1)" "${cur2:-$(default_nic2_addr "$VMBR1_ADDR")}")}"
+    HS_NIC2_ADDR="${HS_NIC2_ADDR:-$(ask "${hs[1]} address/CIDR (2nd storage IP, same subnet as vmbr1)" "${cur2:-$(default_nic2_addr "$VMBR1_ADDR")}" "an address/prefix in the vmbr1 subnet" v_cidr)}"
     valid_cidr "$HS_NIC2_ADDR" || die "Bad ${hs[1]} address: $HS_NIC2_ADDR"
     [[ "$(net_of "$HS_NIC2_ADDR")" == "$(net_of "$VMBR1_ADDR")" ]] || die "${hs[1]} must be in the same subnet as vmbr1 ($(net_of "$VMBR1_ADDR"))."
     if [[ -z $cur2 ]] && ping -c1 -W1 "${HS_NIC2_ADDR%/*}" >/dev/null 2>&1; then
@@ -1654,7 +1703,7 @@ verify_network() {
   [[ -n $line ]] && { (( rc )) && warn "MTU: $line(want $want)" || ok "MTU: $line"; }
 
   if [[ -n ${HS_TEST_IP}${PEER_HS_IP} ]]; then
-    local t; t="$(ask "Jumbo ping target on the high-speed net (blank to skip)" "${PEER_HS_IP:-$HS_TEST_IP}")"
+    local t; t="$(ask "Jumbo ping target on the high-speed net (blank to skip)" "${PEER_HS_IP:-$HS_TEST_IP}" "an IPv4 address, or blank" v_ip_or_blank)"
     if [[ -n $t ]]; then
       local src srcs=("")
       [[ -n $n2 ]] && srcs=("$(ip -4 -o addr show dev vmbr1 | awk '{print $4}' | cut -d/ -f1 | head -1)" \
@@ -1811,14 +1860,18 @@ cluster_check_version() { # 0 ok/warn, 1 fatal
     err "Major version mismatch: cluster ${peer_ver}, this node ${local_ver}."; return 1
   elif [[ $peer_ver != "$local_ver" ]]; then
     warn "Version differs (cluster ${peer_ver}, this node ${local_ver})."
-    (( DO_UPGRADE )) && warn "The upgrade stage runs before the join and should close the gap."
+    if [[ "$(printf '%s\n%s\n' "$local_ver" "$peer_ver" | sort -V | head -1)" == "$local_ver" ]]; then
+      (( DO_UPGRADE )) && warn "The upgrade stage runs before the join and should close the gap."
+    else
+      warn "This node is NEWER than the cluster. Fine within ${local_ver%%.*}.x; upgrade the other nodes soon."
+    fi
   else ok "PVE version matches (${local_ver})"; fi
   return 0
 }
 
 cluster_join_plan() {
   local rc=0
-  CL_PEER="${CLUSTER_PEER:-$(ask "IP of an existing cluster node" "")}"
+  CL_PEER="${CLUSTER_PEER:-$(ask "IP of an existing cluster node" "" "an IPv4 address" v_ip)}"
   valid_ip "$CL_PEER" || die "Need the IP of a cluster node (got '${CL_PEER}')."
   ping -c 2 -W 2 "$CL_PEER" >/dev/null 2>&1 || die "$CL_PEER does not answer ping."
   CL_PW="$CLUSTER_PASSWORD"
@@ -1897,11 +1950,11 @@ cluster_join_exec() {
 
   local l0 l1="" want1=0
   [[ " $CL_LINKS " == *" 1 "* ]] && want1=1
-  l0="${CLUSTER_LINK0:-$(ask "corosync link0 address for this node (mgmt)" "$(local_ip_of vmbr0)")}"
+  l0="${CLUSTER_LINK0:-$(ask "corosync link0 address for this node (mgmt)" "$(local_ip_of vmbr0)" "an IPv4 address configured on this node" v_link)}"
   valid_ip "$l0" || die "Bad link0: $l0"
   if (( want1 )); then
     local d1; d1="$(local_ip_of vmbr1)"; [[ -z $d1 && -n $VMBR1_ADDR ]] && d1="${VMBR1_ADDR%/*}"
-    l1="${CLUSTER_LINK1:-$(ask "corosync link1 address for this node (high-speed)" "$d1")}"
+    l1="${CLUSTER_LINK1:-$(ask "corosync link1 address for this node (high-speed)" "$d1" "an IPv4 address configured on this node" v_link)}"
     valid_ip "$l1" || die "Cluster uses link1, so this node needs one too (got '${l1}')."
   elif [[ -n $(local_ip_of vmbr1) ]]; then
     warn "Cluster only uses link0. vmbr1 won't carry corosync; adding link1 means editing corosync.conf cluster-wide."
@@ -1965,7 +2018,7 @@ cluster_join_exec() {
 }
 
 cluster_create_plan() {
-  CL_NAME="${CLUSTER_NAME:-$(ask "New cluster name (permanent, max 15 chars)" "$(hostname | sed -E 's/[0-9]+$//; s/-$//')")}"
+  CL_NAME="${CLUSTER_NAME:-$(ask "New cluster name (permanent, max 15 chars)" "$(hostname | sed -E 's/[0-9]+$//; s/-$//')" "1-15 letters, digits or dashes" v_clname)}"
   [[ $CL_NAME =~ ^[A-Za-z0-9-]{1,15}$ ]] || die "Cluster name must be 1-15 chars [A-Za-z0-9-]."
   ok "Will create cluster '${CL_NAME}' after the network stage (link0=vmbr0, link1=vmbr1)"
 }
@@ -1973,8 +2026,8 @@ cluster_create_plan() {
 cluster_create_exec() {
   local l0 l1 d1
   d1="$(local_ip_of vmbr1)"; [[ -z $d1 && -n $VMBR1_ADDR ]] && d1="${VMBR1_ADDR%/*}"
-  l0="${CLUSTER_LINK0:-$(ask "corosync link0 address (mgmt)" "$(local_ip_of vmbr0)")}"
-  l1="${CLUSTER_LINK1:-$(ask "corosync link1 address (high-speed, blank for none)" "$d1")}"
+  l0="${CLUSTER_LINK0:-$(ask "corosync link0 address (mgmt)" "$(local_ip_of vmbr0)" "an IPv4 address configured on this node" v_link)}"
+  l1="${CLUSTER_LINK1:-$(ask "corosync link1 address (high-speed, blank for none)" "$d1" "an IPv4 address configured on this node, or blank" v_link_or_blank)}"
   valid_ip "$l0" || die "Bad link0: $l0"
   [[ -z $l1 ]] || valid_ip "$l1" || die "Bad link1: $l1"
   [[ -z $l1 ]] && warn "Single corosync link. Adding link1 later means editing corosync.conf on every node."
@@ -2043,7 +2096,7 @@ cluster_migration() {
   [[ -n $cnet ]] && def="keep"
 
   local pick net
-  pick="${MIGRATION_NET:-$(ask "Migration network: bridge name, CIDR, 'keep' or 'skip'" "$def")}"
+  pick="${MIGRATION_NET:-$(ask "Migration network: bridge name, CIDR, 'keep' or 'skip'" "$def" "a bridge with an IPv4 subnet (vmbr0, vmbr1), a CIDR, keep or skip" v_mignet)}"
   case "$pick" in
     skip) summ skip "Migration" "left as is"; return 0 ;;
     keep) [[ -n $cnet ]] || { warn "Nothing to keep; leaving migrations on the default."; return 0; }; net="$cnet" ;;
@@ -2052,7 +2105,7 @@ cluster_migration() {
   esac
 
   local typ
-  typ="${MIGRATION_TYPE:-$(ask "Migration type: secure (SSH tunnel) or insecure (plain TCP, faster; isolated nets only)" "${ctype:-secure}")}"
+  typ="${MIGRATION_TYPE:-$(ask "Migration type: secure (SSH tunnel) or insecure (plain TCP, faster; isolated nets only)" "${ctype:-secure}" "secure or insecure" v_choice secure insecure)}"
   [[ $typ == secure || $typ == insecure ]] || die "Migration type must be secure or insecure."
 
   # every member needs an address in that network or migrations to/from it fail
@@ -2086,7 +2139,7 @@ local_has_ip_in() { local ip; for ip in $(ip -4 -o addr 2>/dev/null | awk '{prin
 cluster_plan() {
   stage "Cluster plan"
   if (( CLUSTERED )); then CL_ACTION=member; ok "Already a cluster member"; summ ok "Cluster" "already a member"; return 0; fi
-  CL_ACTION="${CLUSTER_ACTION:-$(ask "Cluster: skip, join an existing cluster, or create a new one? (skip/join/create)" "skip")}"
+  CL_ACTION="${CLUSTER_ACTION:-$(ask "Cluster: skip, join an existing cluster, or create a new one? (skip/join/create)" "skip" "skip, join or create" v_choice skip join create)}"
   case "$CL_ACTION" in
     skip|"") CL_ACTION=skip; ok "Staying standalone"; summ skip "Cluster" "standalone" ;;
     join)   cluster_join_plan ;;
@@ -2122,7 +2175,7 @@ setup_storage() {
     return 0
   fi
   local layout
-  layout="${STORAGE_LAYOUT:-$(ask "NFS storage: vast (multi-datastore on DNS prefixes), single, or skip?" "skip")}"
+  layout="${STORAGE_LAYOUT:-$(ask "NFS storage: vast (multi-datastore on DNS prefixes), single, or skip?" "skip" "vast, single or skip" v_choice vast single skip)}"
   case "$layout" in
     vast)   setup_storage_vast ;;
     single) setup_storage_single ;;
@@ -2175,11 +2228,11 @@ vast_sync() { # refresh vastnfs mount options for VAST storages, if vastnfs is o
 
 setup_storage_single() {
   local id server nfs_export content opts
-  id="$(ask "Storage ID" "vast-ds1")"
+  id="$(ask "Storage ID" "vast-ds1" "letters, digits, dash, dot or underscore" v_storage_id)"
   storage_exists "$id" && { ok "Storage '$id' already defined (cluster-wide config); skipping."; return 0; }
-  server="$(ask "NFS server (FQDN or VIP)" "")"
+  server="$(ask "NFS server (FQDN or VIP)" "" "a hostname or IP, or blank to skip" v_fqdn_or_blank)"
   [[ -n $server ]] || { warn "No server given; skipping."; return 0; }
-  nfs_export="$(ask "Export path" "/proxmox/ds-1")"
+  nfs_export="$(ask "Export path" "/proxmox/ds-1" "an absolute path like /proxmox/ds-1" v_abspath)"
   content="$(ask "Content types" "images,iso,vztmpl,backup")"
   opts="$(ask "Mount options" "vers=3,nconnect=${NFS_NCONNECT:-$(nconnect_for "$(hs_link_speed)")},hard,proto=tcp")"
   info "Test-mounting ${server}:${nfs_export}"
@@ -2200,11 +2253,11 @@ setup_storage_vast() {
   if [[ -z ${VAST_POOL_FQDN:-} && -r $VAST_CLUSTER_CONF ]]; then
     VAST_POOL_FQDN="$(awk -F= '$1=="POOL_FQDN"{print $2}' "$VAST_CLUSTER_CONF" | tr -d '"')"
   fi
-  pool="${VAST_POOL_FQDN:-$(ask "VAST VIP pool FQDN (VAST DNS must be delegated)" "")}"
+  pool="${VAST_POOL_FQDN:-$(ask "VAST VIP pool FQDN (VAST DNS must be delegated)" "" "a hostname, or blank to skip" v_fqdn_or_blank)}"
   [[ -n $pool ]] || { warn "No VIP pool FQDN; skipping."; summ skip "Storage" "no VIP pool given"; return 0; }
-  base="${VAST_EXPORT_BASE:-$(ask "View parent path on VAST" "/proxmox/datastores/${CL_NAME:-$(hostname -s)}")}"
+  base="${VAST_EXPORT_BASE:-$(ask "View parent path on VAST" "/proxmox/datastores/${CL_NAME:-$(hostname -s)}" "an absolute path" v_abspath)}"
   count="${VAST_DS_COUNT}"
-  (( ASSUME_YES )) || count="$(ask "Number of image datastores (views ${base}/ds1..dsN must exist)" "$count")"
+  (( ASSUME_YES )) || count="$(ask "Number of image datastores (views ${base}/ds1..dsN must exist)" "$count" "a number from 1 to 16" v_int 1 16)"
   [[ $count =~ ^[0-9]+$ ]] && (( count >= 1 && count <= 16 )) || die "Datastore count must be 1-16."
   pfx="${VAST_ID_PREFIX}"
   speed="$(hs_link_speed)"
